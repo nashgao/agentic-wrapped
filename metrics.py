@@ -22,7 +22,6 @@ from common import OUT, Y0, Y1, YEAR
 
 DATA = os.path.join(OUT, "data.sqlite")
 MONTHS = [f"{YEAR}-{m:02d}" for m in range(1, 13)]
-HARNESSES = ["claude-code", "opencode", "codex", "omp"]
 MQ = "strftime('%Y-%m', ts/1000, 'unixepoch', 'localtime')"
 DAY = "date(ts/1000, 'unixepoch', 'localtime')"
 TOK = ("coalesce(tok_in,0)+coalesce(tok_out,0)+coalesce(tok_reason,0)+coalesce(tok_cache_read,0)"
@@ -220,9 +219,9 @@ def leverage(M):
     M["super"]["peak_concurrency"] = peak and {"n": len(buckets[peak]),
                                                "date": local(peak * 300000).strftime("%Y-%m-%d %H:%M")}
 
-    L["agents"] = [dict(zip(("harness", "agent", "sessions"), r)) for r in q(
+    L["agents"] = [dict(zip(("harness", "agent", "sessions"), r)) for r in q(  # omp names each subagent after its task
         "select harness, agent, count(*) from sess where parent_id is not null and agent is not null "
-        "and harness in ('opencode','codex','claude-code') group by 1,2 order by 3 desc limit 5")]
+        "and harness != 'omp' group by 1,2 order by 3 desc limit 5")]
     fan = q("select harness, root_id, count(*)-1 n from sess group by 1,2 order by n desc limit 1")
     M["super"]["biggest_fanout"] = {"harness": fan[0][0], "subagents": fan[0][2]} if fan else None
 
@@ -409,7 +408,7 @@ if __name__ == "__main__":
     M = {"year": YEAR, "super": {}}
     headline(M, end)
     eras(M)
-    M["harnesses"] = [h for h in HARNESSES if any(M["eras"]["prompts"].get(h, []))]
+    M["harnesses"] = sorted(M["eras"]["prompts"], key=lambda h: -sum(M["eras"]["prompts"][h]))  # busiest first
     leverage(M)
     rhythm(M, end)
     prompting(M)

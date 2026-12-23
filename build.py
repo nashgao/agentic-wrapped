@@ -6,6 +6,7 @@
   build.py git      which project each session was in, and the year's commits in those repositories
   build.py price    what each model reply would cost at public API list prices (models.dev)
 """
+import glob
 import json
 import os
 import re
@@ -19,8 +20,6 @@ from collections import Counter
 from common import HOME, OUT, Y0, Y1, YEAR
 
 DATA = os.path.join(OUT, "data.sqlite")
-SRC = {"opencode": "src_opencode.sqlite", "omp": "src_omp.sqlite", "claude-code": "src_claude.sqlite",
-       "codex": "src_codex.sqlite"}
 # Slash commands that only drive the harness UI: they never reach a model, so they are not prompts.
 UI_COMMAND = (r"^/(clear|model|plugin|effort|login|logout|compact|tui|buddy|exit|quit|resume|config|help|cost|usage|"
               r"mcp|agents|doctor|theme|vim|rename|export|context|memory|permissions|hooks|ide|fast|rewind|sandbox|"
@@ -54,7 +53,7 @@ R_COLS = ("harness, session_id, ts, dur_ms, model, provider, effort, tok_in, tok
 
 
 def merge():
-    found = {h: os.path.join(OUT, f) for h, f in SRC.items() if os.path.exists(os.path.join(OUT, f))}
+    found = sorted(glob.glob(os.path.join(OUT, "src_*.sqlite")))  # one per tool that had something to read
     if not found:
         sys.exit(f"Nothing to merge: no src_*.sqlite in {OUT}. Run the ingesters first (or just run.py).")
     if os.path.exists(DATA):
@@ -62,9 +61,11 @@ def merge():
     db = sqlite3.connect(DATA)
     db.create_function("regexp", 2, lambda p, s: 1 if s is not None and re.search(p, s) else 0)
     db.executescript("pragma journal_mode=off; pragma synchronous=off;" + SCHEMA)
-    for h, path in found.items():
+    for path in found:
         db.execute("attach ? as s", (path,))
-        extra = ", purpose, ttft_ms" if h == "omp" else ", NULL, NULL"
+        # a reader may record what a model call was for (a side call rather than an agent turn) and its latency
+        optional = {r[1] for r in db.execute("pragma s.table_info(response)")}
+        extra = ", purpose, ttft_ms" if {"purpose", "ttft_ms"} <= optional else ", NULL, NULL"
         db.executescript(f"""
             insert into session select {S_COLS} from s.session;
             insert into prompt select harness, session_id, ts, dir, kind, text, chars, src, 1 from s.prompt;
@@ -90,11 +91,11 @@ def merge():
         create index resp_ts on response(ts);
         create index sess_root on session(harness, root_id);
     """)
-    # Human prompts are counted once. Claude Code and Codex keep a typed-prompt history that outlives the
-    # transcripts, so history rows are the canonical ones and the transcript's copies are not. A transcript
-    # prompt stays canonical only where history has nothing to say: a top-level session you typed into that
-    # history never recorded, or no history file at all.
-    for h in ("claude-code", "codex"):
+    # Human prompts are counted once. Some tools (Claude Code, Codex) keep a typed-prompt history that outlives
+    # the transcripts, so their history rows are the canonical ones and the transcript's copies are not. A
+    # transcript prompt stays canonical only where history has nothing to say: a top-level session you typed
+    # into that history never recorded, or no history file at all.
+    for (h,) in db.execute("select distinct harness from prompt where src='history'").fetchall():
         # history rows with no session id cannot be matched to a session: up to the last of them, history rules
         loose = db.execute("select coalesce(max(ts), 0) from prompt where harness=? and src='history' "
                            "and coalesce(session_id,'')=''", (h,)).fetchone()[0]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Claude Code -> src_claude.sqlite
 
-    python3 ingest_claude.py
+    python3 -m readers.claude        (from the folder that holds run.py)
 
 Reads Claude Code's own folder, ~/.claude or $CLAUDE_CONFIG_DIR, and never writes to it:
   history.jsonl          one line per prompt typed

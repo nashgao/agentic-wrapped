@@ -10,6 +10,7 @@ no price list) is left out rather than shown empty.
 import glob
 import html
 import json
+import math
 import os
 import re
 import subprocess
@@ -19,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 
-from common import HOME, OUT, ROOT
+from common import HOME, NAMES, OUT, ROOT
 
 if not os.path.exists(os.path.join(OUT, "metrics.json")):
     sys.exit(f"{OUT}/metrics.json is missing: run metrics.py first (or just run.py)")
@@ -30,8 +31,7 @@ H, E, L, R, P, F, S, O, W, SU = (M[k] for k in ("headline", "eras", "leverage", 
 MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 MONTH = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
          "November", "December"]
-HN = {"claude-code": "Claude Code", "opencode": "opencode", "codex": "Codex", "omp": "omp"}
-TONE = {"claude-code": "a-paper", "opencode": "a-green", "codex": "a-orange", "omp": "a-pink"}
+HN = {h: NAMES.get(h, h) for h in M["harnesses"]}
 esc = html.escape
 
 
@@ -132,6 +132,16 @@ stats = R["stats"]
 ORDER = sorted(M["harnesses"], key=lambda h: next(i for i in range(12) if E["prompts"][h][i]))
 prompts_m = [sum(E["prompts"][h][i] for h in ORDER) for i in range(12)]
 lead = [max(ORDER, key=lambda h: E["prompts"][h][i]) for i in range(12)]
+# A colour each. The busiest harness picks first: its usual colour if it has one, else the strongest one left.
+# There are six colours; a seventh harness and any after it share grey.
+USUAL = {"claude-code": "a-paper", "opencode": "a-green", "codex": "a-orange", "omp": "a-pink"}
+TONE = {}
+for h in M["harnesses"]:
+    left = [t for t in ("a-paper", "a-green", "a-orange", "a-pink", "a-green2", "a-orange2") if t not in TONE.values()]
+    TONE[h] = USUAL[h] if USUAL.get(h) in left else (left or ["a-mute"])[0]
+leaders = [h for h in ORDER if any(lead[i] == h and prompts_m[i] for i in range(12))]
+LEGEND = [(TONE[h], HN[h]) for h in leaders if TONE[h] != "a-mute"] + [("a-mute", "Others")] * any(
+    TONE[h] == "a-mute" for h in leaders)
 # Months where the transcripts survive for most of what you typed. Without them there is no record of the
 # agents' work, so per-prompt and per-commit figures only speak for these months.
 covered = [i for i in range(12) if prompts_m[i] and L["linked_prompts"][i] >= 0.8 * prompts_m[i]]
@@ -170,7 +180,7 @@ slide("hero dark", "", "Cover", f"""
 </div>
 <div class="art rise" style="--i:2">
   {eq(prompts_m, [TONE[h] for h in lead], MON)}
-  <ul class="key">{"".join(f'<li><i class="dot {TONE[h]}"></i>{HN[h]}</li>' for h in ORDER)}</ul>
+  <ul class="key">{"".join(f'<li><i class="dot {tone}"></i>{name}</li>' for tone, name in LEGEND)}</ul>
   <p class="cap">Prompts you typed each month{", coloured by the harness you used most" if len(ORDER) > 1 else ""}.</p>
 </div>""")
 
@@ -246,9 +256,12 @@ def spans_of(h):
 SPANS = {h: spans_of(h) for h in ORDER}
 seasonal = [h for h in ORDER if SPANS[h]]
 if len(seasonal) >= 2:
+    # the card has room for six lanes: with more seasons than that, the six that held the most prompts
+    busiest = sorted(seasonal, key=lambda h: -sum(sum(E["prompts"][h][a:b]) for a, b in SPANS[h]))[:6]
+    shown = [h for h in seasonal if h in busiest]
     opener = lead[next(i for i in range(12) if prompts_m[i])]
     moves = []
-    for h in seasonal:
+    for h in shown:
         if h != opener:
             took = next((i for i in range(12) if lead[i] == h and prompts_m[i]), None)
             moves.append((SPANS[h][0][0], "joined", h) if took is None else (took, "took over", h))
@@ -258,21 +271,34 @@ if len(seasonal) >= 2:
     story = f"{HN[opener]} opened the year. " + (", ".join(moved[:-1]) + (", and " if len(moved) > 2 else " and ")
                                                  if len(moved) > 1 else "") + moved[-1] + "."
     lanes = []
-    for h in seasonal:
-        v = E["prompts"][h]
-        lanes.append('<div class="lane">' + "".join(  # a lane is named once, on its first stretch
-            f'<span class="pill {TONE[h]}" style="grid-column:{a + 1}/{b + 1}">{f"<b>{HN[h]}</b> " if k == 0 else ""}{n(sum(v[a:b]))}</span>'
-            for k, (a, b) in enumerate(SPANS[h])) + "</div>")
-    gantt = ('<div class="gantt">' + "".join(lanes) + '<div class="lane months">'
+    for h in shown:
+        v, cells = E["prompts"][h], []
+        ink = TONE[h] if TONE[h] in ("a-paper", "a-green", "a-orange", "a-pink") else "a-paper"  # legible on the bar
+        for k, (a, b) in enumerate(SPANS[h]):
+            name, count = HN[h] if k == 0 else "", n(sum(v[a:b]))  # a lane is named once, on its first stretch
+            label = (f"<b>{name}</b> " if name else "") + count
+            bar = f'<span class="pill {ink}" style="grid-column:{a + 1}/{b + 1}">'
+            # months a bar must span to hold its label at the tightest size, a still: about 0.28 of a month a letter
+            if b - a >= math.ceil(len(f"{name} {count}".strip()) * 0.28 + 0.75):
+                cells.append(f"{bar}{label}</span>")
+                continue
+            # too short a stretch for that: the label goes beside the bar, on the side with more room
+            before = a - (SPANS[h][k - 1][1] if k else 0)
+            after = (SPANS[h][k + 1][0] if k + 1 < len(SPANS[h]) else 12) - b
+            cells.append(f'{bar}</span><span class="tag" style="grid-column:{b + 1}/{b + 1 + after}">{label}</span>'
+                         if after >= before else
+                         f'{bar}</span><span class="tag left" style="grid-column:{a + 1 - before}/{a + 1}">{label}</span>')
+        lanes.append('<div class="lane">' + "".join(cells) + "</div>")
+    gantt = (f'<div class="gantt" style="--lanes:{len(lanes)}">' + "".join(lanes) + '<div class="lane months">'
              + "".join(f"<span>{m}</span>" for m in MON) + "</div></div>")
-    count = words(len(seasonal))
+    count = words(len(seasonal))  # a harness you barely touched has no season, so it is not in the count either
     slide("light", "t-orange", "Seasons", f"""
 <div class="say">
   <p class="kicker rise">Your seasons</p>
-  <h2 class="title big mid rise" style="--i:1"><span>{count} harnesses.</span> <span>{count} seasons.</span></h2>
+  <h2 class="title big mid rise" style="--i:1">{f"<span>{count} harnesses.</span> " if len(seasonal) == len(ORDER) else ""}<span>{count} seasons.</span></h2>
   <p class="sub rise" style="--i:2">{story}</p>
 </div>
-<div class="art wide rise" style="--i:3">{gantt}<p class="cap">Months with {floor} or more prompts in a harness, and the prompts typed in that stretch.</p></div>""", solo=True)
+<div class="art wide rise" style="--i:3">{gantt}<p class="cap">{f"The six busiest of {len(seasonal)}. " if len(shown) < len(seasonal) else ""}Months with {floor} or more prompts in a harness, and the prompts typed in that stretch.</p></div>""", solo=True)
 
 # ---- top models ----------------------------------------------------------------------------------------------------
 models = [m for m in E["models"] if m["tokens"]]
@@ -607,7 +633,10 @@ h1,h2{font-family:var(--font-display);font-weight:700}
 .gantt{display:grid;gap:clamp(6px,1.2vmin,14px)}
 .lane{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:clamp(3px,.6vmin,8px);min-height:clamp(28px,4.6vh,60px)}
 .pill{display:flex;align-items:center;gap:.5em;padding:0 1.1em;border-radius:var(--radius-pill);background:var(--art-ink);color:var(--a);font-size:var(--deck-label);font-weight:500;white-space:nowrap;overflow:hidden}
-.pill b{font-size:1.15em}
+.pill b,.tag b{font-size:1.15em}
+.lane>*{grid-row:1}
+.tag{display:flex;align-items:center;gap:.5em;padding:0 .5em;font-size:var(--deck-label);font-weight:500;white-space:nowrap}
+.tag.left{justify-content:flex-end}
 .lane.months{min-height:0;font-size:var(--deck-label);font-weight:700;opacity:.72}
 .lane.months span{text-align:center}
 .rank{list-style:none;padding:0;display:grid}
@@ -661,7 +690,7 @@ body[data-tone=light] .nav #next{background:var(--hud);color:var(--hud-on)}
   .tiles,.tiles.four{grid-template-columns:repeat(2,minmax(0,1fr))}
   .tiles li:last-child:nth-child(odd){grid-column:1/-1}
   .legend{grid-template-columns:minmax(0,1fr)}
-  .pill{padding:0 .7em}.pill b{font-size:1em}
+  .pill{padding:0 .7em}.pill b,.tag b{font-size:1em}
   .dots{max-width:min(100%,30vh)}
 }
 @media (min-width:861px) and (orientation:landscape){.tiles{grid-template-columns:repeat(3,minmax(0,1fr))}.tiles.four{grid-template-columns:repeat(4,minmax(0,1fr))}}
@@ -688,8 +717,9 @@ body[data-tone=light] .nav #next{background:var(--hud);color:var(--hud-on)}
 .still .tiles{grid-auto-rows:1fr}
 .still .tiles b{font-size:6.4vw}
 .still .tiles.traits b{font-size:14vw}
-.still .lane:not(.months){min-height:11vw}
-.still .pill{font-size:var(--deck-body)}
+.still .gantt{grid-template-rows:repeat(var(--lanes),minmax(0,11vw)) auto;min-height:0}
+.still .lane:not(.months){min-height:0}
+.still .pill,.still .tag{font-size:var(--deck-body)}
 .still .legend{grid-template-columns:repeat(2,minmax(0,1fr))}
 .still .dots{max-width:none}
 """

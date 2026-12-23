@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""opencode -> src_opencode.sqlite
+"""opencode -> src_opencode.sqlite, and Kilo Code -> src_kilo.sqlite
 
-    python3 ingest_opencode.py                          both steps below, in order
-    python3 ingest_opencode.py scan [max_part_rowid]    read-only pass over opencode.db into oc_* staging tables
-    python3 ingest_opencode.py derive                   staging -> unified session / prompt / tool_call / response
+    python3 -m readers.opencode                          both steps below, in order (from the folder that holds run.py)
+    python3 -m readers.opencode scan [max_part_rowid]    read-only pass over opencode.db into oc_* staging tables
+    python3 -m readers.opencode derive                   staging -> unified session / prompt / tool_call / response
+    python3 -m readers.opencode --kilo                   the same for Kilo Code
 
 Reads opencode's database, opencode/opencode.db under ~/.local/share or $XDG_DATA_HOME. It is only ever
-opened with mode=ro. The scan reads every message and part, so it is the slow step on a large database.
+opened read-only. The scan reads every message and part, so it is the slow step on a large database.
+
+Kilo Code's CLI and editor extension are a fork of opencode and keep the same tables in a database of their own,
+kilo/kilo.db in the same place, or wherever $KILO_DB points. Nobody has run --kilo against a real Kilo database yet.
+Kilo imports the tasks of its old extension, and of Roo Code, into that database with no tokens and no model.
+readers/cline.py reads those tasks from their own files, which have both, so the imported copies are left out here.
 
 Writes src_opencode.sqlite into the output folder (./out, or $WRAPPED_OUT): the staging tables, plus the
 unified tables that build.py merges. `scan` recreates the file, `derive` rebuilds the unified tables in it.
@@ -26,10 +32,10 @@ from multiprocessing import Pool
 
 import common
 
-SRC = os.path.abspath(os.path.join(
-    os.environ.get("XDG_DATA_HOME") or os.path.join(common.HOME, ".local", "share"), "opencode", "opencode.db"))
-OUT = os.path.join(common.OUT, "src_opencode.sqlite")
-H = "opencode"
+H = "kilo" if "--kilo" in sys.argv else "opencode"
+SRC = os.path.abspath((H == "kilo" and os.environ.get("KILO_DB")) or os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.join(common.HOME, ".local", "share"), H, f"{H}.db"))
+OUT = os.path.join(common.OUT, f"src_{H}.sqlite")
 WORKERS = min(12, os.cpu_count() or 1)
 
 STAGING = """
@@ -46,28 +52,11 @@ create table oc_user_text(part_id text, message_id text, session_id text, ts int
 create table oc_part_stat(session_id text, type text, n int, bytes int);
 """
 
-UNIFIED = """
-CREATE TABLE session(
-  harness TEXT NOT NULL, id TEXT NOT NULL, parent_id TEXT, root_id TEXT NOT NULL, origin TEXT NOT NULL,
-  dir TEXT, title TEXT, agent TEXT, model TEXT, provider TEXT, effort TEXT, profile TEXT, version TEXT,
-  t_start INTEGER NOT NULL, t_end INTEGER NOT NULL,
-  n_user INTEGER NOT NULL DEFAULT 0, n_assistant INTEGER NOT NULL DEFAULT 0,
-  n_tool INTEGER NOT NULL DEFAULT 0, n_tool_err INTEGER NOT NULL DEFAULT 0,
-  tok_in INTEGER, tok_out INTEGER, tok_reason INTEGER, tok_cache_read INTEGER, tok_cache_write INTEGER,
-  cost_usd REAL, n_compact INTEGER NOT NULL DEFAULT 0, n_abort INTEGER NOT NULL DEFAULT 0,
-  bytes INTEGER, src_file TEXT, PRIMARY KEY(harness, id));
-CREATE TABLE prompt(harness TEXT NOT NULL, session_id TEXT, ts INTEGER NOT NULL, dir TEXT, kind TEXT NOT NULL,
-  text TEXT NOT NULL, chars INTEGER NOT NULL, src TEXT NOT NULL);
-CREATE TABLE tool_call(harness TEXT NOT NULL, session_id TEXT NOT NULL, ts INTEGER NOT NULL, dur_ms INTEGER,
-  tool TEXT NOT NULL, ok INTEGER, arg TEXT, err TEXT);
-CREATE TABLE response(harness TEXT NOT NULL, session_id TEXT NOT NULL, ts INTEGER NOT NULL, dur_ms INTEGER,
-  model TEXT, provider TEXT, effort TEXT, tok_in INTEGER, tok_out INTEGER, tok_reason INTEGER,
-  tok_cache_read INTEGER, tok_cache_write INTEGER, cost_usd REAL, stop TEXT);
-"""
+UNIFIED = common.UNIFIED
 
 
-def ro(path=SRC):
-    return sqlite3.connect(pathlib.Path(path).as_uri() + "?mode=ro", uri=True)
+def ro():
+    return common.readonly(SRC)
 
 
 def ranges(table, step, cap=None):
@@ -115,7 +104,7 @@ ARG_KEYS = ("command", "filePath", "file_path", "path", "pattern", "url", "query
 
 def init_parts():
     global USER
-    c = ro(OUT)
+    c = sqlite3.connect(pathlib.Path(OUT).as_uri() + "?mode=ro", uri=True)  # our own staging file
     USER = frozenset(r[0] for r in c.execute("select id from oc_message where role='user'"))
     c.close()
 
@@ -359,9 +348,15 @@ def derive():
             st[0] + (mbytes.get(sid) or 0), None,
         ))
     db.executemany(f"insert into session values ({','.join('?' * 29)})", out)
+    if H == "kilo":  # the imported copies of tasks whose own files are still on this machine
+        from readers.cline import migrated
+        gone = [(H, sid) for sid in migrated()]
+        for table, column in (("session", "id"), ("prompt", "session_id"), ("tool_call", "session_id"),
+                              ("response", "session_id")):
+            db.executemany(f"delete from {table} where harness=? and {column}=?", gone)
     db.commit()
     count = lambda sql, *a: db.execute(sql, a).fetchone()[0]
-    print("opencode: " + "  ".join(f"{t} {count(f'select count(*) from {t}')}"
+    print(f"{H}: " + "  ".join(f"{t} {count(f'select count(*) from {t}')}"
                                    for t in ("session", "prompt", "tool_call", "response")))
     n_year = count("select count(*) from session where t_start>=? and t_start<?", common.Y0, common.Y1)
     print(f"  in {common.YEAR}: {n_year} sessions started")
@@ -370,17 +365,18 @@ def derive():
 
 
 def main(args):
+    args = [a for a in args if a != "--kilo"]
     cmd = args[0] if args else ""
     if cmd not in ("", "scan", "derive"):
         sys.exit(__doc__)
     if not os.path.isfile(SRC):
         remove_out()
-        print(f"opencode: skipped, no database at {SRC}")
+        print(f"{common.NAMES[H]}: skipped, no database at {SRC}")
         return 0
     if cmd != "derive":
         scan(int(args[1]) if len(args) > 1 else None)
     elif not os.path.isfile(OUT):
-        sys.exit("ingest_opencode.py derive: nothing to derive from, run scan first")
+        sys.exit("readers.opencode derive: nothing to derive from, run scan first")
     if cmd != "scan":
         derive()
     return 0

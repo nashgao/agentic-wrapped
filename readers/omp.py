@@ -3,10 +3,10 @@
 omp's transcripts are read through its own `archive` API rather than parsed from disk, so this one step runs
 inside omp instead of from run.py. Start omp in this folder and run, in an eval cell:
 
-    %load "ingest_omp.py"
+    %load "readers/omp.py"
 
 Then run `python3 run.py` as usual; it picks the result up. This file is not a standalone script: it relies on the
-kernel's top-level `await` and its `archive` global, so `python3 ingest_omp.py` will not work.
+kernel's top-level `await` and its `archive` global, so running it with python3 will not work.
 
 Model replies, tokens and cost come from each profile's stats.db, which is what `omp stats` shows. Bring those
 up to date first, from a terminal:
@@ -27,12 +27,11 @@ from collections import Counter
 from datetime import datetime
 
 sys.path.insert(0, os.getcwd())  # the eval kernel starts in the folder omp was started in
-from common import HOME, OUT, ROOT  # noqa: E402
+from common import HOME, OUT, UNIFIED, readonly  # noqa: E402
 
 PROFILES = sorted(os.listdir(f"{HOME}/.omp/profiles")) if os.path.isdir(f"{HOME}/.omp/profiles") else []
 ROOTS = {"default": f"{HOME}/.omp/agent/sessions", **{p: f"{HOME}/.omp/profiles/{p}/agent/sessions" for p in PROFILES}}
 STATS_DB = {"default": f"{HOME}/.omp/stats.db", **{p: f"{HOME}/.omp/profiles/{p}/stats.db" for p in PROFILES}}
-UNIFIED = open(os.path.join(ROOT, "ingest_opencode.py")).read().split('UNIFIED = """')[1].split('"""')[0]
 ARG_KEYS = ("command", "path", "pattern", "query", "url", "title", "op", "file", "name")
 DISPATCH = re.compile(r"^(Reply with exactly|reply (with|:)|You are working inside Orca|User: )", re.I)
 INJECTED = re.compile(r"^(\[budget notice\]|The working directory changed from|<system-reminder>|<system-notice>)")
@@ -125,7 +124,7 @@ resp, compactions, judged = [], Counter(), 0
 for p, f in STATS_DB.items():
     if not os.path.exists(f):
         continue
-    c = sqlite3.connect(f"file:{f}?mode=ro", uri=True)
+    c = readonly(f)
     q = ("select session_file, entry_id, timestamp, duration, model, provider, stop_reason, input_tokens, output_tokens, "
          "cache_read_tokens, cache_write_tokens, cost_total, purpose, ttft, folder from messages")
     for r in c.execute(q):

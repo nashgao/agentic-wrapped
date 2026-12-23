@@ -26,7 +26,14 @@ args = parser.parse_args()
 if args.year:
     os.environ["WRAPPED_YEAR"] = str(args.year)
 
-from common import HOME, OUT, ROOT, YEAR  # noqa: E402  (reads WRAPPED_YEAR, so it comes after --year)
+from common import HOME, OUT, ROOT, YEAR, drop  # noqa: E402  (reads WRAPPED_YEAR, so it comes after --year)
+
+# One reader per tool: what it writes (out/src_<key>.sqlite) and how it is started. A reader whose tool has left
+# nothing on this machine says so in one line and writes nothing. readers/omp.py is not here: it runs inside omp.
+READERS = {"claude": ["readers.claude"], "codex": ["readers.codex"], "opencode": ["readers.opencode"],
+           "kilo": ["readers.opencode", "--kilo"], "kimi": ["readers.kimi"], "antigravity": ["readers.antigravity"],
+           "gemini": ["readers.gemini"], "copilot": ["readers.copilot"], "cursor": ["readers.cursor"],
+           "cline": ["readers.cline"], "aider": ["readers.aider"], "droid": ["readers.droid"]}
 
 
 def step(title, script, *extra):
@@ -36,19 +43,25 @@ def step(title, script, *extra):
         sys.exit(done.returncode)
 
 
+failed = []
 if not args.skip_ingest:
-    step("Reading Claude Code", "ingest_claude.py")
-    step("Reading Codex", "ingest_codex.py")
-    step("Reading opencode", "ingest_opencode.py")
+    print("\n== Reading what each tool left on this machine", flush=True)
+    for key, command in READERS.items():
+        if subprocess.run([sys.executable, "-m", *command], cwd=ROOT).returncode:
+            drop(key)  # whatever it wrote before it failed is incomplete
+            failed.append(key)
+            print(f"!! The {key} reader failed, so that tool is left out. The rest carries on.", flush=True)
 if os.path.isdir(os.path.join(HOME, ".omp")) and not os.path.exists(os.path.join(OUT, "src_omp.sqlite")):
-    print("\nomp is installed but has not been read. That step runs inside omp: see the top of ingest_omp.py.")
+    print("\nomp is installed but has not been read. That step runs inside omp: see the top of readers/omp.py.")
 if not glob.glob(os.path.join(OUT, "src_*.sqlite")):
-    sys.exit("\nNo transcripts found. This reads Claude Code, Codex, opencode and omp; none of them has left "
-             "anything on this machine where it was expected.")
+    sys.exit("\nNo transcripts found: none of the tools this reads has left anything on this machine where it "
+             "was expected. The README lists the tools and the folders.")
 step("Putting it together", "build.py")
 step(f"Counting {YEAR}", "metrics.py")
 step("Drawing the deck", "wrapped.py", *(["--stills"] if args.stills else []))
 deck = os.path.join(OUT, "wrapped.html")
 print(f"\nDone: {deck}")
+if failed:
+    print(f"Left out, because the reader failed: {', '.join(failed)}. The error is further up; please report it.")
 if not args.no_open:
     webbrowser.open(Path(deck).as_uri())

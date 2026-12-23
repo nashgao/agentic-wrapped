@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Codex CLI -> src_codex.sqlite
 
-    python3 ingest_codex.py
+    python3 -m readers.codex        (from the folder that holds run.py)
 
 Reads Codex's own folder, ~/.codex or $CODEX_HOME, and never writes to it:
   sessions/, archived_sessions/    rollouts, *.jsonl and *.jsonl.zst
