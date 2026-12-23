@@ -1,0 +1,4 @@
+# everything read from your machine, and everything made from it
+out/
+__pycache__/
+.DS_Store
